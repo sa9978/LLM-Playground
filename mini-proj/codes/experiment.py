@@ -302,6 +302,9 @@ def run_experiment(
         question = example["question"]
         gold_answer = example["answer"]
 
+        if method_name == "least_to_most":
+            print(f"Example {i + 1}/{n_examples}", flush=True)
+
         output = generator.generate(
             question=question,
             method=method_name,

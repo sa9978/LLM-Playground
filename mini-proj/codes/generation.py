@@ -78,6 +78,36 @@ class GSM8KGenerator:
             }
         ]
 
+    @staticmethod
+    def _least_to_most_decomposition_messages(question):
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are solving a math problem. Break this problem into "
+                    "smaller easier subproblems that can be solved "
+                    "sequentially. List the subproblems only.\n\n"
+                    f"Question: {question}"
+                )
+            }
+        ]
+
+    @staticmethod
+    def _least_to_most_solution_messages(question, subproblems):
+        return [
+            {
+                "role": "user",
+                "content": (
+                    "You are solving this problem step by step. Use the "
+                    "following subproblems and solve them in order. Show your "
+                    "reasoning and provide the final answer in the format "
+                    "#### number.\n\n"
+                    f"Original question: {question}\n\n"
+                    f"Subproblems:\n{subproblems}"
+                )
+            }
+        ]
+
     def direct_greedy(self, question, max_new_tokens=128):
         return self._generate(
             messages=self._direct_messages(question),
@@ -122,6 +152,26 @@ class GSM8KGenerator:
             top_p=top_p
         )
 
+    def least_to_most(self, question, max_new_tokens=256):
+        subproblems = self._generate(
+            messages=self._least_to_most_decomposition_messages(question),
+            max_new_tokens=max_new_tokens,
+            do_sample=False
+        )
+        print("Decomposition generated", flush=True)
+
+        final_solution = self._generate(
+            messages=self._least_to_most_solution_messages(
+                question,
+                subproblems
+            ),
+            max_new_tokens=max_new_tokens,
+            do_sample=False
+        )
+        print("Final solution generated", flush=True)
+
+        return final_solution
+
     def generate(self, question, method, **kwargs):
         if method == "direct_greedy":
             return self.direct_greedy(question, **kwargs)
@@ -135,8 +185,11 @@ class GSM8KGenerator:
         if method == "cot_sampling":
             return self.cot_sampling(question, **kwargs)
 
+        if method == "least_to_most":
+            return self.least_to_most(question, **kwargs)
+
         raise ValueError(
             f"Unknown method: {method}. "
             "Choose from: direct_greedy, direct_sampling, "
-            "cot_greedy, cot_sampling."
+            "cot_greedy, cot_sampling, least_to_most."
         )
