@@ -1,5 +1,7 @@
 import os
 import csv
+import json
+import tempfile
 from collections import Counter
 
 from evaluation import GSM8KEvaluator
@@ -105,6 +107,7 @@ def _load_self_consistency_results(csv_path):
             row["example_id"] = int(row["example_id"])
             row["vote_count"] = int(row["vote_count"])
             row["agreement_rate"] = float(row["agreement_rate"])
+            row["tie"] = row.get("tie", "false").lower() == "true"
             row["exact_match"] = (
                 row["exact_match"].lower() == "true"
             )
@@ -118,6 +121,83 @@ def _load_self_consistency_results(csv_path):
     return results
 
 
+_SELF_CONSISTENCY_FIELDS = [
+    "example_id",
+    "question",
+    "gold",
+    "raw_sample_outputs",
+    "sample_predictions",
+    "majority_prediction",
+    "vote_count",
+    "agreement_rate",
+    "tie",
+    "exact_match",
+]
+
+
+def _save_self_consistency_checkpoint(results, csv_path):
+    """Atomically replace the CSV so an interrupted write stays recoverable."""
+    output_dir = os.path.dirname(csv_path)
+    os.makedirs(output_dir, exist_ok=True)
+
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(csv_path)}.",
+        suffix=".tmp",
+        dir=output_dir,
+        text=True,
+    )
+
+    try:
+        with os.fdopen(fd, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(
+                f,
+                fieldnames=_SELF_CONSISTENCY_FIELDS,
+            )
+            writer.writeheader()
+            writer.writerows(
+                sorted(results, key=lambda row: row["example_id"])
+            )
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(temporary_path, csv_path)
+    except Exception:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+        raise
+
+
+def _majority_vote(predictions):
+    """Return an unresolved result when the highest vote count is tied."""
+    counts = Counter(
+        prediction
+        for prediction in predictions
+        if prediction is not None
+    )
+
+    if not counts:
+        return None, 0, False
+
+    vote_count = max(counts.values())
+    winners = [
+        prediction
+        for prediction, count in counts.items()
+        if count == vote_count
+    ]
+    tie = len(winners) > 1
+
+    return (None if tie else winners[0]), vote_count, tie
+
+
+def _all_samples_failed(row):
+    try:
+        predictions = json.loads(row["sample_predictions"])
+    except (KeyError, TypeError, json.JSONDecodeError):
+        return row["majority_prediction"] is None and not row["tie"]
+
+    return all(prediction is None for prediction in predictions)
+
+
 def _self_consistency_metrics(
     results,
     dataset_name,
@@ -129,6 +209,10 @@ def _self_consistency_metrics(
 ):
     n_total = len(results)
     correct = sum(row["exact_match"] for row in results)
+    parse_failure_count = sum(
+        _all_samples_failed(row) for row in results
+    )
+    tie_count = sum(row["tie"] for row in results)
     average_agreement_rate = (
         sum(row["agreement_rate"] for row in results) / n_total
         if n_total else 0.0
@@ -138,11 +222,19 @@ def _self_consistency_metrics(
         "dataset": dataset_name,
         "model": model_name,
         "method": experiment_name,
+        "n_examples": n_total,
         "n_total": n_total,
         "n_samples": n_samples,
         "temperature": temperature,
         "top_p": top_p,
         "accuracy": correct / n_total if n_total else 0.0,
+        "correct_count": correct,
+        "parse_failure_count": parse_failure_count,
+        "parse_failure_rate": (
+            parse_failure_count / n_total if n_total else 0.0
+        ),
+        "tie_count": tie_count,
+        "tie_rate": tie_count / n_total if n_total else 0.0,
         "average_agreement_rate": average_agreement_rate,
     }
 
@@ -253,6 +345,7 @@ def run_self_consistency_experiment(
     force_rerun=False,
     answer_extractor_model=None,
     answer_extractor_tokenizer=None,
+    verbose=True,
 ):
     if n_samples < 1:
         raise ValueError("n_samples must be at least 1.")
@@ -281,24 +374,43 @@ def run_self_consistency_experiment(
     csv_path = os.path.join(results_dir, f"{experiment_name}.csv")
 
     if os.path.exists(csv_path) and not force_rerun:
-        print("Existing result found.")
-        print("Skipping generation:")
-        print(csv_path)
+        results = _load_self_consistency_results(csv_path)
+        completed_ids = {
+            row["example_id"] for row in results
+        }
 
-        evaluator.results = _load_self_consistency_results(csv_path)
-        metrics = _self_consistency_metrics(
-            evaluator.results,
-            dataset_name,
-            model_name,
-            experiment_name,
-            n_samples,
-            temperature,
-            top_p,
+        if all(i in completed_ids for i in range(n_examples)):
+            print("Existing result found.")
+            print("Skipping generation:")
+            print(csv_path)
+
+            evaluator.results = sorted(
+                results,
+                key=lambda row: row["example_id"],
+            )
+            metrics = _self_consistency_metrics(
+                evaluator.results,
+                dataset_name,
+                model_name,
+                experiment_name,
+                n_samples,
+                temperature,
+                top_p,
+            )
+            return metrics, evaluator
+
+        print(
+            f"Resuming with {len(completed_ids)}/{n_examples} "
+            "examples completed."
         )
-        return metrics, evaluator
+    else:
+        results = []
+        completed_ids = set()
+
+        if save_csv and force_rerun:
+            _save_self_consistency_checkpoint(results, csv_path)
 
     print("Running self-consistency generation...")
-    results = []
     extract_prediction = (
         evaluator.extract_model_prediction
         if answer_extractor_model is not None
@@ -306,14 +418,31 @@ def run_self_consistency_experiment(
     )
 
     for i in range(n_examples):
+        if i in completed_ids:
+            continue
+
         example = dataset[split][i]
         question = example["question"]
         gold = evaluator.extract_gold(example["answer"])
 
+        if verbose:
+            print(
+                f"Example {i + 1}/{n_examples}: "
+                f"generating {n_samples} samples",
+                flush=True,
+            )
+
         raw_samples = []
         sample_predictions = []
 
-        for _ in range(n_samples):
+        for sample_index in range(n_samples):
+            if verbose:
+                print(
+                    f"  Sample {sample_index + 1}/{n_samples}: generating...",
+                    end="",
+                    flush=True,
+                )
+
             output = generator.generate(
                 question=question,
                 method="cot_sampling",
@@ -322,30 +451,33 @@ def run_self_consistency_experiment(
                 top_p=top_p,
             )
             raw_samples.append(output)
-            sample_predictions.append(extract_prediction(output))
 
-        valid_predictions = [
-            prediction
-            for prediction in sample_predictions
-            if prediction is not None
-        ]
+            if verbose:
+                print(" extracting...", end="", flush=True)
 
-        if valid_predictions:
-            majority_prediction, vote_count = Counter(
-                valid_predictions
-            ).most_common(1)[0]
-        else:
-            majority_prediction = None
-            vote_count = 0
+            prediction = extract_prediction(output)
+            sample_predictions.append(prediction)
+
+            if verbose:
+                print(f" done (prediction={prediction!r})", flush=True)
+
+        majority_prediction, vote_count, tie = _majority_vote(
+            sample_predictions
+        )
 
         results.append({
             "example_id": i,
             "question": question,
             "gold": gold,
-            "sample_predictions": str(sample_predictions),
+            "raw_sample_outputs": json.dumps(
+                raw_samples,
+                ensure_ascii=False,
+            ),
+            "sample_predictions": json.dumps(sample_predictions),
             "majority_prediction": majority_prediction,
             "vote_count": vote_count,
             "agreement_rate": vote_count / n_samples,
+            "tie": tie,
             "exact_match": (
                 majority_prediction is not None
                 and gold is not None
@@ -353,37 +485,21 @@ def run_self_consistency_experiment(
             ),
         })
 
-        print(f"{i + 1}/{n_examples} completed")
+        if save_csv:
+            _save_self_consistency_checkpoint(results, csv_path)
 
-    evaluator.results = results
+        print(f"{i + 1}/{n_examples} completed", flush=True)
+
+    evaluator.results = sorted(
+        results,
+        key=lambda row: row["example_id"],
+    )
 
     if save_csv:
-        with open(
-            csv_path,
-            "w",
-            newline="",
-            encoding="utf-8"
-        ) as f:
-            writer = csv.DictWriter(
-                f,
-                fieldnames=list(results[0].keys()) if results else [
-                    "example_id",
-                    "question",
-                    "gold",
-                    "sample_predictions",
-                    "majority_prediction",
-                    "vote_count",
-                    "agreement_rate",
-                    "exact_match",
-                ]
-            )
-            writer.writeheader()
-            writer.writerows(results)
-
         print(f"Saved results to:\n{csv_path}")
 
     metrics = _self_consistency_metrics(
-        results,
+        evaluator.results,
         dataset_name,
         model_name,
         experiment_name,
