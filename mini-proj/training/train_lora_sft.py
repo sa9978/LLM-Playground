@@ -36,7 +36,35 @@ def _resolve_training_dtype(torch_dtype):
 
 
 def _format_training_example(tokenizer, question, answer):
-    user_content = f"Solve this math problem:\n\n{question}"
+
+    # Split GSM8K answer into reasoning and final answer
+    if "####" in answer:
+        reasoning, final_answer = answer.split(
+            "####",
+            1
+        )
+        reasoning = reasoning.strip()
+        final_answer = final_answer.strip()
+
+    else:
+        reasoning = answer.strip()
+        final_answer = ""
+
+    structured_answer = (
+        "<think>\n"
+        f"{reasoning}\n"
+        "</think>\n\n"
+        "<answer>\n"
+        f"{final_answer}\n"
+        "</answer>"
+    )
+
+
+    user_content = (
+        "Solve this math problem:\n\n"
+        f"{question}"
+    )
+
 
     messages = [
         {
@@ -45,7 +73,9 @@ def _format_training_example(tokenizer, question, answer):
         }
     ]
 
+
     if getattr(tokenizer, "chat_template", None):
+
         prompt_text = tokenizer.apply_chat_template(
             messages,
             tokenize=False,
@@ -58,6 +88,7 @@ def _format_training_example(tokenizer, question, answer):
         )
 
     else:
+
         prompt = (
             f"User:\n{user_content}\n\n"
             "Assistant:\n"
@@ -68,10 +99,12 @@ def _format_training_example(tokenizer, question, answer):
             add_special_tokens=True,
         )
 
+
     answer_ids = tokenizer.encode(
-        answer,
+        structured_answer,
         add_special_tokens=False,
     )
+
 
     if (
         tokenizer.eos_token_id is not None
@@ -80,9 +113,13 @@ def _format_training_example(tokenizer, question, answer):
             or answer_ids[-1] != tokenizer.eos_token_id
         )
     ):
-        answer_ids.append(tokenizer.eos_token_id)
+        answer_ids.append(
+            tokenizer.eos_token_id
+        )
+
 
     full_ids = prompt_ids + answer_ids
+
 
     return prompt_ids, full_ids
 
@@ -268,6 +305,12 @@ def train_lora_sft(
     if gradient_checkpointing:
         model.enable_input_require_grads()
 
+        model.gradient_checkpointing_enable(
+        gradient_checkpointing_kwargs={
+            "use_reentrant": False
+        }
+        )
+
 
     model.print_trainable_parameters()
 
@@ -291,9 +334,6 @@ def train_lora_sft(
 
         gradient_accumulation_steps=
         gradient_accumulation_steps,
-
-        gradient_checkpointing=
-        gradient_checkpointing,
 
         logging_steps=logging_steps,
 
