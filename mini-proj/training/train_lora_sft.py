@@ -1,5 +1,6 @@
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from peft import LoraConfig, TaskType, get_peft_model
@@ -20,6 +21,32 @@ DEFAULT_LORA_TARGET_MODULES = [
     "up_proj",
     "down_proj",
 ]
+
+
+def _prepare_output_dir(output_dir):
+    """Mount Google Drive when needed, then create the output directory."""
+    resolved_output_dir = Path(output_dir).expanduser().resolve()
+    drive_root = Path("/content/drive")
+
+    if resolved_output_dir == drive_root or drive_root in resolved_output_dir.parents:
+        if not os.path.ismount(drive_root):
+            try:
+                from google.colab import drive
+            except ImportError as exc:
+                raise RuntimeError(
+                    "The output directory is on /content/drive, but Google "
+                    "Colab's Drive mounting API is unavailable."
+                ) from exc
+
+            drive.mount(str(drive_root))
+
+            if not (drive_root / "MyDrive").is_dir():
+                raise RuntimeError(
+                    "Google Drive mounting did not create /content/drive/MyDrive."
+                )
+
+    os.makedirs(resolved_output_dir, exist_ok=True)
+    return str(resolved_output_dir)
 
 
 def _resolve_training_dtype(torch_dtype):
@@ -248,14 +275,14 @@ def train_lora_sft(
     torch_dtype="auto",
     gradient_checkpointing=True,
     logging_steps=10,
+    save_strategy="steps",
+    save_steps=100,
+    save_total_limit=3,
     seed=42,
     resume_from_checkpoint=None,
 ):
 
-    os.makedirs(
-        output_dir,
-        exist_ok=True
-    )
+    output_dir = _prepare_output_dir(output_dir)
 
 
     tokenizer = AutoTokenizer.from_pretrained(
@@ -339,9 +366,9 @@ def train_lora_sft(
 
 
         # checkpoint support
-        save_strategy="steps",
-        save_steps=100,
-        save_total_limit=3,
+        save_strategy=save_strategy,
+        save_steps=save_steps,
+        save_total_limit=save_total_limit,
 
 
         report_to="none",
@@ -370,6 +397,21 @@ def train_lora_sft(
         resume_from_checkpoint=resume_from_checkpoint
     )
 
+    checkpoints = sorted(
+        Path(output_dir).glob("checkpoint-*"),
+        key=lambda path: int(path.name.rsplit("-", 1)[-1]),
+    )
+
+    if (
+        str(save_strategy).lower().endswith("steps")
+        and trainer.state.global_step >= save_steps
+        and not checkpoints
+    ):
+        raise RuntimeError(
+            "Training passed the first checkpoint step, but Trainer did not "
+            f"write a checkpoint to {output_dir}."
+        )
+
 
     # Save only LoRA adapter
     model.save_pretrained(
@@ -385,5 +427,10 @@ def train_lora_sft(
     print(
         f"Saved LoRA adapter to:\n{output_dir}"
     )
+
+    if checkpoints:
+        print(
+            f"Latest resumable checkpoint:\n{checkpoints[-1]}"
+        )
 
     return trainer
