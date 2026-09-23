@@ -91,9 +91,10 @@ def run_lora_experiment(
     force_rerun=False,
     adapter_path=None,
     adapter_name=None,
-    project_root="/content/drive/MyDrive/LLM/MiniProject",
+    project_root="/content/drive/MyDrive/LLM/MiniProject/GSM8K",
     answer_extractor_model=None,
     answer_extractor_tokenizer=None,
+    evaluator_class=LoRAGSM8KEvaluator,
     **generation_kwargs,
 ):
     """Run one LoRA experiment, including resumable self-consistency."""
@@ -103,6 +104,21 @@ def run_lora_experiment(
             + ", ".join(sorted(_METHODS))
             + "."
         )
+
+    if ((answer_extractor_model is None)
+            != (answer_extractor_tokenizer is None)):
+        raise ValueError(
+            "answer_extractor_model and answer_extractor_tokenizer must be "
+            "provided together."
+        )
+
+    if answer_extractor_model is generator.model:
+        raise ValueError(
+            "Do not use the LoRA generation model as the answer extractor. "
+            "Pass the same separately loaded base extractor model/tokenizer "
+            "used by the non-LoRA experiment."
+        )
+
     if method_name == "lora_self_consistency":
         return _run_self_consistency(
             dataset=dataset, generator=generator, model_name=model_name,
@@ -112,11 +128,12 @@ def run_lora_experiment(
             project_root=project_root,
             answer_extractor_model=answer_extractor_model,
             answer_extractor_tokenizer=answer_extractor_tokenizer,
+            evaluator_class=evaluator_class,
             **generation_kwargs,
         )
 
     experiment_name = _experiment_name(method_name, n_examples, generation_kwargs)
-    evaluator = LoRAGSM8KEvaluator(
+    evaluator = evaluator_class(
         model_name=model_name, method_name=experiment_name,
         dataset_name=dataset_name, project_root=project_root,
         adapter_name=_adapter_name(generator, adapter_path, adapter_name),
@@ -151,6 +168,7 @@ def _run_self_consistency(
     dataset, generator, model_name, n_examples, split, dataset_name,
     save_csv, force_rerun, adapter_path, adapter_name, project_root,
     answer_extractor_model, answer_extractor_tokenizer,
+    evaluator_class,
     n_samples=5, temperature=0.7, top_p=0.9, max_new_tokens=1024,
     **unused_kwargs,
 ):
@@ -161,7 +179,7 @@ def _run_self_consistency(
         "n_samples": n_samples, "max_new_tokens": max_new_tokens,
     }
     experiment_name = _experiment_name("lora_self_consistency", n_examples, settings)
-    evaluator = LoRAGSM8KEvaluator(
+    evaluator = evaluator_class(
         model_name=model_name, method_name=experiment_name,
         dataset_name=dataset_name, project_root=project_root,
         adapter_name=_adapter_name(generator, adapter_path, adapter_name),

@@ -47,10 +47,15 @@ class LoRAGSM8KEvaluator(GSM8KEvaluator):
         return cls.extract_strict_prediction(text)
 
     def get_results_dir(self):
-        adapter = (
-            self.adapter_name.replace("\\", "/").rstrip("/").split("/")[-1]
+        model = (
+            self.model_name
+            .replace("/", "_")
             .replace(" ", "_")
         )
-        path = os.path.join(self.project_root, "results", "lora", adapter)
+        path = os.path.join(
+            self.project_root,
+            model,
+            "results",
+        )
         os.makedirs(path, exist_ok=True)
         return path
