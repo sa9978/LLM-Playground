@@ -167,6 +167,7 @@ class _GSM8KV3Trainer(_GSM8KV2Trainer):
                 "exact_snapshot_verified",
                 "historical_api_compatibility_verified",
                 "historical_reproducibility_level",
+                "torch_private_typing_compatibility_shim",
             )
         }
 

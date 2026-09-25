@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from dataclasses import fields
 from pathlib import Path
 from types import ModuleType
+from typing import TypeVar
 
 import torch
 from datasets import DatasetDict
@@ -90,6 +91,7 @@ def _atomic_write_json(data, path):
 
 def _require_pinned_lighteval():
     """Accept the requested SHA or a verified 0.6.0.dev0-compatible build."""
+    torch_typing_shim_applied = _install_historical_torch_typing_compatibility()
     install_command = (
         "pip install \"git+https://github.com/huggingface/lighteval.git@"
         f"{HISTORICAL_LIGHTEVAL_COMMIT}\""
@@ -135,11 +137,22 @@ def _require_pinned_lighteval():
         "installed_commit_if_known": installed_commit,
         "exact_snapshot_verified": exact_snapshot_verified,
         "historical_api_compatibility_verified": True,
+        "torch_private_typing_compatibility_shim": torch_typing_shim_applied,
         "historical_reproducibility_level": (
             "exact_snapshot" if exact_snapshot_verified
             else "verified_0.6.0.dev0_compatible"
         ),
     }
+
+
+def _install_historical_torch_typing_compatibility():
+    """Restore the typing-only symbol removed after historical Torch releases."""
+    import torch.utils.data.distributed as distributed_data
+
+    if hasattr(distributed_data, "T_co"):
+        return False
+    distributed_data.T_co = TypeVar("T_co", covariant=True)
+    return True
 
 
 def _historical_api_compatibility_error():
