@@ -1,5 +1,6 @@
 """LoRA SFT v2 for GSM8K with aligned prompts and validation selection."""
 
+import hashlib
 import inspect
 import json
 import os
@@ -7,16 +8,17 @@ import re
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
-from peft import LoraConfig, TaskType, get_peft_model
+from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
     Trainer,
     TrainingArguments,
 )
-from transformers.trainer_utils import EvalLoopOutput
+from transformers.trainer_utils import EvalLoopOutput, get_last_checkpoint
 
 try:
     from codes.generation import GSM8KGenerator
@@ -239,19 +241,63 @@ def _generation_accuracy(
     max_new_tokens,
     batch_size,
     label,
+    progress_dir=None,
+    global_step=0,
 ):
-    """Measure strict GSM8K exact match using free-running generation."""
-    correct = 0
-    parsed = 0
+    """Measure exact match, resuming saved per-example generations."""
     total = len(raw_dataset)
+    dataset_fingerprint = hashlib.sha256(
+        json.dumps(
+            {
+                "questions": list(raw_dataset["question"]),
+                "answers": list(raw_dataset["answer"]),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()[:16]
+
+    progress_path = None
+    completed_records = {}
+    if progress_dir is not None:
+        progress_dir = Path(progress_dir)
+        progress_dir.mkdir(parents=True, exist_ok=True)
+        safe_label = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+        progress_path = progress_dir / (
+            f"{safe_label}_step-{global_step}_n-{total}_"
+            f"tokens-{max_new_tokens}_{dataset_fingerprint}.jsonl"
+        )
+        print(f"{label} progress file: {progress_path}", flush=True)
+        if progress_path.is_file():
+            with progress_path.open("r", encoding="utf-8") as progress_file:
+                for line in progress_file:
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    index = record.get("index")
+                    if isinstance(index, int) and 0 <= index < total:
+                        completed_records[index] = record
+
+    if completed_records:
+        print(
+            f"{label} generation: resuming with "
+            f"{len(completed_records)}/{total} already completed",
+            flush=True,
+        )
+
     was_training = model.training
     original_padding_side = tokenizer.padding_side
     tokenizer.padding_side = "left"
     model.eval()
 
     try:
-        for start in range(0, total, batch_size):
-            batch = raw_dataset[start:start + batch_size]
+        pending_indices = [
+            index for index in range(total) if index not in completed_records
+        ]
+        for offset in range(0, len(pending_indices), batch_size):
+            indices = pending_indices[offset:offset + batch_size]
+            batch = raw_dataset[indices]
             questions = batch["question"]
             gold_answers = batch["answer"]
             prompts = [
@@ -287,17 +333,37 @@ def _generation_accuracy(
                 )
 
             prompt_length = inputs["input_ids"].shape[1]
-            for output, gold_text in zip(outputs, gold_answers):
+            new_records = []
+            for index, output, gold_text in zip(
+                indices,
+                outputs,
+                gold_answers,
+            ):
                 prediction_text = tokenizer.decode(
                     output[prompt_length:],
                     skip_special_tokens=True,
                 )
                 prediction = _extract_strict_answer(prediction_text)
                 gold = _extract_strict_answer(gold_text)
-                parsed += prediction is not None
-                correct += prediction is not None and prediction == gold
+                record = {
+                    "index": index,
+                    "prediction": prediction,
+                    "gold": gold,
+                    "parsed": prediction is not None,
+                    "correct": (
+                        prediction is not None and prediction == gold
+                    ),
+                }
+                completed_records[index] = record
+                new_records.append(record)
 
-            completed = min(start + batch_size, total)
+            if progress_path is not None:
+                with progress_path.open("a", encoding="utf-8") as progress_file:
+                    for record in new_records:
+                        progress_file.write(json.dumps(record) + "\n")
+                    progress_file.flush()
+
+            completed = len(completed_records)
             print(
                 f"{label} generation: {completed}/{total}",
                 flush=True,
@@ -307,6 +373,12 @@ def _generation_accuracy(
         if was_training:
             model.train()
 
+    correct = sum(
+        bool(record["correct"]) for record in completed_records.values()
+    )
+    parsed = sum(
+        bool(record["parsed"]) for record in completed_records.values()
+    )
     return {
         "accuracy": correct / total if total else 0.0,
         "correct": int(correct),
@@ -350,6 +422,8 @@ class _GSM8KV2Trainer(Trainer):
             self.accuracy_max_new_tokens,
             self.accuracy_batch_size,
             "Validation",
+            progress_dir=Path(self.args.output_dir) / "generation_progress",
+            global_step=self.state.global_step,
         )
         train = _generation_accuracy(
             self.model,
@@ -358,6 +432,8 @@ class _GSM8KV2Trainer(Trainer):
             self.accuracy_max_new_tokens,
             self.accuracy_batch_size,
             "Training sample",
+            progress_dir=Path(self.args.output_dir) / "generation_progress",
+            global_step=self.state.global_step,
         )
 
         metrics = dict(output.metrics)
@@ -417,12 +493,62 @@ def train_lora_sft_v2(
     torch_dtype="auto",
     gradient_checkpointing=True,
     logging_steps=10,
+    save_steps=None,
     save_total_limit=3,
+    disable_tqdm=False,
     seed=42,
     resume_from_checkpoint=None,
 ):
-    """Train LoRA v2 and select the best epoch by validation exact match."""
+    """Train LoRA v2 and select the best epoch by validation exact match.
+
+    ``resume_from_checkpoint=True`` resumes the newest Trainer checkpoint,
+    validates an already-saved adapter when no checkpoint remains, or starts
+    fresh when the output directory contains neither.
+    """
     output_dir = _prepare_output_dir(output_dir)
+
+    adapter_only_resume = False
+    if resume_from_checkpoint is True:
+        latest_checkpoint = get_last_checkpoint(output_dir)
+        adapter_files_exist = all(
+            os.path.isfile(os.path.join(output_dir, filename))
+            for filename in (
+                "adapter_config.json",
+                "adapter_model.safetensors",
+            )
+        )
+        if latest_checkpoint is not None:
+            resume_from_checkpoint = latest_checkpoint
+            print(
+                f"Automatically resuming from:\n{resume_from_checkpoint}",
+                flush=True,
+            )
+        elif adapter_files_exist:
+            resume_from_checkpoint = None
+            adapter_only_resume = True
+            print(
+                "No Trainer checkpoint remains, but a saved adapter was "
+                "found; skipping optimization and validating that adapter.",
+                flush=True,
+            )
+        else:
+            resume_from_checkpoint = None
+            print(
+                "No checkpoint or saved adapter was found; starting fresh.",
+                flush=True,
+            )
+    elif resume_from_checkpoint is False:
+        resume_from_checkpoint = None
+    elif resume_from_checkpoint is not None:
+        resume_from_checkpoint = str(
+            Path(resume_from_checkpoint).expanduser().resolve()
+        )
+        if not os.path.isdir(resume_from_checkpoint):
+            raise FileNotFoundError(
+                "The requested checkpoint directory does not exist:\n"
+                f"{resume_from_checkpoint}"
+            )
+
     tokenizer = AutoTokenizer.from_pretrained(model_name)
 
     if tokenizer.pad_token_id is None:
@@ -479,31 +605,41 @@ def train_lora_sft_v2(
     model = AutoModelForCausalLM.from_pretrained(
         model_name,
         torch_dtype=dtype,
-        device_map="auto",
     )
     model.config.use_cache = False
 
-    lora_config = LoraConfig(
-        task_type=TaskType.CAUSAL_LM,
-        r=lora_r,
-        lora_alpha=lora_alpha,
-        lora_dropout=lora_dropout,
-        target_modules=(
-            lora_target_modules
-            if lora_target_modules is not None
-            else DEFAULT_LORA_TARGET_MODULES_V2
-        ),
-        bias="none",
-    )
-    model = get_peft_model(model, lora_config)
+    if adapter_only_resume:
+        model = PeftModel.from_pretrained(
+            model,
+            output_dir,
+            is_trainable=False,
+        )
+    else:
+        lora_config = LoraConfig(
+            task_type=TaskType.CAUSAL_LM,
+            r=lora_r,
+            lora_alpha=lora_alpha,
+            lora_dropout=lora_dropout,
+            target_modules=(
+                lora_target_modules
+                if lora_target_modules is not None
+                else DEFAULT_LORA_TARGET_MODULES_V2
+            ),
+            bias="none",
+        )
+        model = get_peft_model(model, lora_config)
 
-    if gradient_checkpointing:
+    if gradient_checkpointing and not adapter_only_resume:
         model.enable_input_require_grads()
         model.gradient_checkpointing_enable(
             gradient_checkpointing_kwargs={"use_reentrant": False}
         )
 
     model.print_trainable_parameters()
+
+    save_by_steps = save_steps is not None
+    if save_by_steps and save_steps <= 0:
+        raise ValueError("save_steps must be positive or None.")
 
     training_args = _training_arguments(
         output_dir,
@@ -514,10 +650,17 @@ def train_lora_sft_v2(
             "per_device_train_batch_size": per_device_train_batch_size,
             "per_device_eval_batch_size": per_device_train_batch_size,
             "gradient_accumulation_steps": gradient_accumulation_steps,
+            "logging_strategy": "steps",
             "logging_steps": logging_steps,
-            "save_strategy": "epoch",
+            "logging_first_step": True,
+            "disable_tqdm": disable_tqdm,
+            "save_strategy": "steps" if save_by_steps else "epoch",
+            **({"save_steps": save_steps} if save_by_steps else {}),
             "save_total_limit": save_total_limit,
-            "load_best_model_at_end": True,
+            # Transformers requires save/eval strategies to match when this is
+            # enabled. Step checkpoints are for recovery; the one-epoch V2
+            # run still saves its final adapter in output_dir below.
+            "load_best_model_at_end": not save_by_steps,
             "metric_for_best_model": "eval_gsm8k_accuracy",
             "greater_is_better": True,
             "report_to": "none",
@@ -542,9 +685,19 @@ def train_lora_sft_v2(
         accuracy_batch_size=accuracy_batch_size,
     )
 
-    train_result = trainer.train(
-        resume_from_checkpoint=resume_from_checkpoint
-    )
+    if adapter_only_resume:
+        train_result = SimpleNamespace(metrics={
+            "train_runtime": 0.0,
+            "train_samples_per_second": 0.0,
+            "train_steps_per_second": 0.0,
+            "train_loss": 0.0,
+            "epoch": float(num_train_epochs),
+            "resumed_adapter_for_validation": True,
+        })
+    else:
+        train_result = trainer.train(
+            resume_from_checkpoint=resume_from_checkpoint
+        )
 
     # Trainer reloads the best epoch according to eval_gsm8k_accuracy. Reuse
     # its recorded metrics instead of running the full validation generation
@@ -555,13 +708,17 @@ def train_lora_sft_v2(
         if "eval_gsm8k_accuracy" in record
     ]
     if not validation_history:
-        raise RuntimeError(
-            "Training completed without validation accuracy metrics."
+        print(
+            "No completed validation record was found in the checkpoint; "
+            "running validation now.",
+            flush=True,
         )
-    validation_metrics = max(
-        validation_history,
-        key=lambda record: record["eval_gsm8k_accuracy"],
-    )
+        validation_metrics = trainer.evaluate()
+    else:
+        validation_metrics = max(
+            validation_history,
+            key=lambda record: record["eval_gsm8k_accuracy"],
+        )
     train_loss_metrics = trainer.evaluate(
         eval_dataset=train_loss_dataset,
         metric_key_prefix="train_eval",
@@ -573,7 +730,9 @@ def train_lora_sft_v2(
         "train_examples": len(raw_train),
         "validation_examples": len(raw_validation),
         "best_model_checkpoint": trainer.state.best_model_checkpoint,
-        "best_validation_accuracy": trainer.state.best_metric,
+        "best_validation_accuracy": validation_metrics[
+            "eval_gsm8k_accuracy"
+        ],
         "lora_target_modules": list(
             lora_target_modules
             if lora_target_modules is not None
@@ -594,7 +753,10 @@ def train_lora_sft_v2(
     print(f"Saved selected LoRA v2 adapter to:\n{output_dir}")
     print(f"Saved training metrics to:\n{metrics_path}")
     print(f"Best checkpoint: {trainer.state.best_model_checkpoint}")
-    print(f"Best validation accuracy: {trainer.state.best_metric}")
+    print(
+        "Best validation accuracy: "
+        f"{metrics['best_validation_accuracy']}"
+    )
 
     return trainer
 
