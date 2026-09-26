@@ -92,6 +92,7 @@ def _atomic_write_json(data, path):
 def _require_pinned_lighteval():
     """Accept the requested SHA or a verified 0.6.0.dev0-compatible build."""
     torch_typing_shim_applied = _install_historical_torch_typing_compatibility()
+    xxhash_string_shim_applied = _install_historical_xxhash_compatibility()
     install_command = (
         "pip install \"git+https://github.com/huggingface/lighteval.git@"
         f"{HISTORICAL_LIGHTEVAL_COMMIT}\""
@@ -138,6 +139,7 @@ def _require_pinned_lighteval():
         "exact_snapshot_verified": exact_snapshot_verified,
         "historical_api_compatibility_verified": True,
         "torch_private_typing_compatibility_shim": torch_typing_shim_applied,
+        "xxhash_string_compatibility_shim": xxhash_string_shim_applied,
         "historical_reproducibility_level": (
             "exact_snapshot" if exact_snapshot_verified
             else "verified_0.6.0.dev0_compatible"
@@ -152,6 +154,30 @@ def _install_historical_torch_typing_compatibility():
     if hasattr(distributed_data, "T_co"):
         return False
     distributed_data.T_co = TypeVar("T_co", covariant=True)
+    return True
+
+
+def _install_historical_xxhash_compatibility():
+    """Allow the historical details logger to hash strings on modern xxhash."""
+    import xxhash
+
+    current = xxhash.xxh64
+    if getattr(current, "_lora_v3_accepts_strings", False):
+        return False
+
+    try:
+        current("historical-lighteval-probe")
+        return False
+    except TypeError:
+        pass
+
+    def xxh64_compatible(value=b"", *args, **kwargs):
+        if isinstance(value, str):
+            value = value.encode("utf-8")
+        return current(value, *args, **kwargs)
+
+    xxh64_compatible._lora_v3_accepts_strings = True
+    xxhash.xxh64 = xxh64_compatible
     return True
 
 
